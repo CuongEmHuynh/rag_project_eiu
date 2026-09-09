@@ -382,15 +382,22 @@ MODELS = [
     "AITeamVN/Vi-Qwen2-3B-RAG",
     # "ricepaper/vi-gemma-2b-RAG",
     # "vinai/PhoGPT-4B-Chat",
-    # "Viet-Mistral/Vistral-7B-Chat"
-    
-    
+    # "Viet-Mistral/Vistral-7B-Chat",
+    "vinai/PhoGPT-4B-Chat",
+    "phamhai/Llama-3.2-3B-Instruct-Frog",
+    "vilm/vietcuna-3b-v2"
+
+
     # # Multilingual
     # "Qwen/Qwen2.5-3B-Instruct",
     # "meta-llama/Llama-3.2-3B-Instruct",
     # "google/gemma-3-4b-it",  
     # "HuggingFaceTB/SmolLM3-3B",
-    # "microsoft/Phi-3.5-mini-instruct"
+    # "microsoft/Phi-3.5-mini-instruct",
+    "meta-llama/Llama-3.2-3B",
+    "Qwen/Qwen2.5-3B",
+    "openbmb/MiniCPM3-4B",
+    "google/gemma-3-4b-it"
 
 
 ]
