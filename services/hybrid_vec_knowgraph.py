@@ -8,11 +8,14 @@ import torch
 import os
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from functools import lru_cache
+from dotenv import load_dotenv
 
-# Neo4j connection setup
+load_dotenv()
+
+# Neo4j connection setup (mật khẩu lấy từ biến môi trường NEO4J_PASSWORD)
 NEO4J_URI = "bolt://localhost:7687"
 NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = "CjeZD6XqRXhg"
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
 driver = GraphDatabase.driver(
     NEO4J_URI,
     auth=(NEO4J_USER, NEO4J_PASSWORD)
@@ -376,9 +379,8 @@ def step5_answer_pipeline(
 # =========== Test 10 models LLM ===========
 MODELS = [
     # Vietnamese
-    # "phamhai/Llama-3.2-3B-Instruct-Frog",
+    "phamhai/Llama-3.2-3B-Instruct-Frog",
     # "vilm/vinallama-2.7b-chat",
-    # "arcee-ai/Arcee-VyLinh",
     "AITeamVN/Vi-Qwen2-3B-RAG",
     # "ricepaper/vi-gemma-2b-RAG",
     # "vinai/PhoGPT-4B-Chat",

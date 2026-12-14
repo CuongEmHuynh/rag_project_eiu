@@ -35,7 +35,7 @@ def sql_connection():
         server=os.getenv("MSSQL_SERVER",""),
         database=os.getenv("MSSQL_DB",""),
         user=os.getenv("MSSQL_USER","sa"),
-        pwd=os.getenv("MSSQL_PASSWORD","Becamex@1234"),
+        pwd=os.getenv("MSSQL_PASSWORD",""),
     )
     conn_encoded = quote_plus(conn)
     engine = create_engine(f"mssql+pyodbc:///?odbc_connect={conn_encoded}")

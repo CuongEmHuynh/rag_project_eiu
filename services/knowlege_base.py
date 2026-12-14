@@ -1,10 +1,15 @@
-import pandas as pd 
+import os
+
+import pandas as pd
+from dotenv import load_dotenv
 from neo4j import GraphDatabase
 
-# setting cho kết nối Neo4j
+load_dotenv()
+
+# setting cho kết nối Neo4j (mật khẩu lấy từ biến môi trường NEO4J_PASSWORD)
 NEO4J_URI = "bolt://localhost:7687"
 NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = "CjeZD6XqRXhg"
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
 
 
 driver = GraphDatabase.driver(

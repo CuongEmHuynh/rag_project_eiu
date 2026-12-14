@@ -11,15 +11,21 @@ Cấu hình dịch vụ bằng biến môi trường::
     NEO4J_URI=bolt://localhost:7687
     NEO4J_USER=neo4j
     NEO4J_PASSWORD=...
+    APP_PRELOAD_EMBEDDING=true
+    APP_PRELOAD_QDRANT=true
+    APP_EMBEDDING_LOCAL_FILES_ONLY=true
+    LLM_MODEL_CACHE_DIR=E:/Master/Project_master/rag_project_eiu/models
 
 Ứng dụng không kết nối Qdrant/Neo4j và không tải model khi import. Mọi tài nguyên
-được khởi tạo lazy ở request đầu tiên. Mỗi request chỉ retrieve một lần, sau đó
-dùng cùng context cho các model đã chọn để bảo đảm phép so sánh công bằng.
+được khởi tạo lazy hoặc preload theo cấu hình. Mỗi request chỉ dùng đúng một
+chunking method và một generation model; query embedding được tái sử dụng khi
+người dùng giữ nguyên câu hỏi để so sánh giữa các collection.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -29,6 +35,7 @@ import gc
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import sys
 import threading
@@ -39,6 +46,9 @@ from urllib.parse import urlparse
 
 
 LOGGER = logging.getLogger("hybrid_rag_demo")
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LLM_MODEL_CACHE_DIR = PROJECT_ROOT / "models"
 
 CHUNK_METHODS = ("fixed", "recursive", "semantic", "sahc")
 METHOD_LENGTH_LABEL = {
@@ -80,16 +90,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             label="Vietcuna 3B v2",
             group="Tiếng Việt",
             prompt_style="plain",
-        ),
-        ModelSpec(
-            model_id="Qwen/Qwen2.5-3B",
-            label="Qwen 2.5 3B",
-            group="Đa ngôn ngữ",
-            prompt_style="plain",
-            warning=(
-                "Đây là base model (pretraining), không phải bản Instruct; "
-                "khả năng tuân thủ prompt RAG có thể thấp."
-            ),
         ),
         ModelSpec(
             model_id="openbmb/MiniCPM3-4B",
@@ -142,6 +142,18 @@ def _env_float(name: str, default: float, *, minimum: float) -> float:
     return value
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().casefold()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} phải là true/false, nhận {raw!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     host: str
@@ -153,25 +165,33 @@ class Settings:
     neo4j_user: str
     neo4j_password: str | None
     embedding_model: str
+    llm_model_cache_dir: Path
     collection_prefix: str
     run_id: str
     default_top_k: int
     default_max_context_chars: int
     default_max_new_tokens: int
     max_input_tokens: int
+    query_embedding_cache_size: int
+    preload_embedding: bool
+    preload_qdrant_client: bool
+    embedding_local_files_only: bool
 
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
             host=os.getenv("APP_DEMO_HOST", "127.0.0.1"),
             port=_env_int("APP_DEMO_PORT", 8001, minimum=1, maximum=65535),
-            qdrant_url=os.getenv("QDRANT_URL", "http://localhost:6333"),
+            qdrant_url=os.getenv("QDRANT_URL", "http://14.225.210.182:6333"),
             qdrant_api_key=os.getenv("QDRANT_API_KEY") or None,
             qdrant_timeout=_env_float("QDRANT_TIMEOUT", 60.0, minimum=0.1),
             neo4j_uri=os.getenv("NEO4J_URI", "bolt://localhost:7687"),
             neo4j_user=os.getenv("NEO4J_USER", "neo4j"),
             neo4j_password=os.getenv("NEO4J_PASSWORD") or None,
             embedding_model=os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3"),
+            llm_model_cache_dir=Path(
+                os.getenv("LLM_MODEL_CACHE_DIR", str(DEFAULT_LLM_MODEL_CACHE_DIR))
+            ).expanduser().resolve(),
             collection_prefix=os.getenv("QDRANT_COLLECTION_PREFIX", "rag"),
             run_id=os.getenv("QDRANT_RUN_ID", "r001"),
             default_top_k=_env_int("APP_TOP_K", 5, minimum=1, maximum=50),
@@ -179,10 +199,18 @@ class Settings:
                 "APP_MAX_CONTEXT_CHARS", 8_000, minimum=1_000, maximum=100_000
             ),
             default_max_new_tokens=_env_int(
-                "APP_MAX_NEW_TOKENS", 512, minimum=32, maximum=4_096
+                "APP_MAX_NEW_TOKENS", 256, minimum=32, maximum=4_096
             ),
             max_input_tokens=_env_int(
                 "APP_MAX_INPUT_TOKENS", 8_192, minimum=512, maximum=131_072
+            ),
+            query_embedding_cache_size=_env_int(
+                "APP_QUERY_CACHE_SIZE", 256, minimum=1, maximum=10_000
+            ),
+            preload_embedding=_env_bool("APP_PRELOAD_EMBEDDING", True),
+            preload_qdrant_client=_env_bool("APP_PRELOAD_QDRANT", True),
+            embedding_local_files_only=_env_bool(
+                "APP_EMBEDDING_LOCAL_FILES_ONLY", True
             ),
         )
 
@@ -213,7 +241,7 @@ def collection_name(method: str, settings: Settings = SETTINGS) -> str:
 class AskRequest:
     question: str
     chunk_method: str
-    model_ids: tuple[str, ...]
+    model_id: str
     use_knowledge_graph: bool
     top_k: int
     max_context_chars: int
@@ -233,13 +261,11 @@ class AskRequest:
                 f"chunk_method phải thuộc: {', '.join(CHUNK_METHODS)}"
             )
 
-        raw_model_ids = payload.get("model_ids")
-        if not isinstance(raw_model_ids, list) or not raw_model_ids:
-            raise ValueError("Phải chọn ít nhất một model sinh câu trả lời.")
-        model_ids = tuple(dict.fromkeys(str(item) for item in raw_model_ids))
-        unknown = [model_id for model_id in model_ids if model_id not in MODEL_SPECS]
-        if unknown:
-            raise ValueError(f"Model không được hỗ trợ: {', '.join(unknown)}")
+        model_id = str(payload.get("model_id") or "").strip()
+        if not model_id:
+            raise ValueError("Phải chọn một model sinh câu trả lời.")
+        if model_id not in MODEL_SPECS:
+            raise ValueError(f"Model không được hỗ trợ: {model_id}")
 
         top_k = _bounded_request_int(
             payload.get("top_k", settings.default_top_k),
@@ -262,7 +288,7 @@ class AskRequest:
         return cls(
             question=question,
             chunk_method=chunk_method,
-            model_ids=model_ids,
+            model_id=model_id,
             use_knowledge_graph=_strict_bool(
                 payload.get("use_knowledge_graph", False),
                 name="use_knowledge_graph",
@@ -375,7 +401,10 @@ class KnowledgeGraphRetriever:
         }
         return queries[route]
 
+    @lru_cache(maxsize=256)
     def retrieve(self, question: str) -> GraphDecision:
+        """Cache route/candidate theo câu hỏi để đổi collection không query Neo4j lại."""
+
         driver = self._get_driver()
         event_type = self.detect_event_type(question)
         with driver.session() as session:
@@ -410,6 +439,7 @@ class KnowledgeGraphRetriever:
         )
 
     def close(self) -> None:
+        self.retrieve.cache_clear()
         with self._lock:
             if self._driver is not None:
                 self._driver.close()
@@ -437,7 +467,57 @@ def get_embedder() -> Any:
     from sentence_transformers import SentenceTransformer
 
     LOGGER.info("Loading embedding model: %s", SETTINGS.embedding_model)
-    return SentenceTransformer(SETTINGS.embedding_model)
+    model_source = SETTINGS.embedding_model
+    if SETTINGS.embedding_local_files_only and not os.path.exists(model_source):
+        # Resolve thành đường dẫn snapshot local. Truyền repo ID trực tiếp cho
+        # Transformers 4.57.x vẫn có thể gọi Hugging Face model_info dù đã đặt
+        # local_files_only=True, gây retry mạng dài khi khởi động.
+        from huggingface_hub import snapshot_download
+
+        try:
+            model_source = snapshot_download(
+                repo_id=model_source,
+                local_files_only=True,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Không tìm thấy embedding model {SETTINGS.embedding_model!r} "
+                "trong Hugging Face cache. Đặt APP_EMBEDDING_LOCAL_FILES_ONLY=false "
+                "để cho phép tải model."
+            ) from exc
+    return SentenceTransformer(
+        model_source,
+        local_files_only=SETTINGS.embedding_local_files_only,
+    )
+
+
+_QUERY_VECTOR_CACHE: OrderedDict[str, tuple[float, ...]] = OrderedDict()
+_QUERY_EMBEDDING_LOCK = threading.Lock()
+
+
+def embed_query(question: str) -> tuple[list[float], bool, float]:
+    """Encode một lần cho cùng câu hỏi khi so sánh nhiều chunk collections."""
+
+    cache_key = _normalize_text(question)
+    started = time.perf_counter()
+    with _QUERY_EMBEDDING_LOCK:
+        cached = _QUERY_VECTOR_CACHE.get(cache_key)
+        if cached is not None:
+            _QUERY_VECTOR_CACHE.move_to_end(cache_key)
+            return list(cached), True, (time.perf_counter() - started) * 1_000
+
+        vector = get_embedder().encode(
+            cache_key,
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        )
+        cached_vector = tuple(float(value) for value in vector.tolist())
+        _QUERY_VECTOR_CACHE[cache_key] = cached_vector
+        _QUERY_VECTOR_CACHE.move_to_end(cache_key)
+        while len(_QUERY_VECTOR_CACHE) > SETTINGS.query_embedding_cache_size:
+            _QUERY_VECTOR_CACHE.popitem(last=False)
+        return list(cached_vector), False, (time.perf_counter() - started) * 1_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,6 +526,10 @@ class RetrievalResult:
     collection: str
     graph: GraphDecision
     elapsed_ms: float
+    graph_ms: float
+    embedding_ms: float
+    embedding_cache_hit: bool
+    qdrant_ms: float
 
 
 def retrieve(request: AskRequest) -> RetrievalResult:
@@ -454,18 +538,15 @@ def retrieve(request: AskRequest) -> RetrievalResult:
     from qdrant_client.models import FieldCondition, Filter, MatchAny
 
     started = time.perf_counter()
+    graph_started = time.perf_counter()
     graph = (
         KG_RETRIEVER.retrieve(request.question)
         if request.use_knowledge_graph
         else GraphDecision(route="DISABLED")
     )
+    graph_ms = (time.perf_counter() - graph_started) * 1_000
 
-    query_vector = get_embedder().encode(
-        request.question,
-        normalize_embeddings=True,
-        convert_to_numpy=True,
-        show_progress_bar=False,
-    ).tolist()
+    query_vector, embedding_cache_hit, embedding_ms = embed_query(request.question)
     query_filter = None
     if graph.document_ids:
         query_filter = Filter(
@@ -478,6 +559,7 @@ def retrieve(request: AskRequest) -> RetrievalResult:
         )
 
     selected_collection = collection_name(request.chunk_method)
+    qdrant_started = time.perf_counter()
     points = get_qdrant_client().query_points(
         collection_name=selected_collection,
         query=query_vector,
@@ -486,11 +568,16 @@ def retrieve(request: AskRequest) -> RetrievalResult:
         with_payload=True,
         with_vectors=False,
     ).points
+    qdrant_ms = (time.perf_counter() - qdrant_started) * 1_000
     return RetrievalResult(
         hits=tuple(points),
         collection=selected_collection,
         graph=graph,
         elapsed_ms=(time.perf_counter() - started) * 1_000,
+        graph_ms=graph_ms,
+        embedding_ms=embedding_ms,
+        embedding_cache_hit=embedding_cache_hit,
+        qdrant_ms=qdrant_ms,
     )
 
 
@@ -734,13 +821,23 @@ def _dtype_for_device(device: str) -> Any:
     return torch.float32
 
 
-def _model_kwargs(spec: ModelSpec, device: str) -> dict[str, Any]:
+def _pretrained_kwargs(spec: ModelSpec) -> dict[str, Any]:
+    """Tham số chung để mọi artifact Hugging Face nằm trong cache dự án."""
+
     kwargs: dict[str, Any] = {
-        "dtype": _dtype_for_device(device),
-        "low_cpu_mem_usage": True,
+        "cache_dir": str(SETTINGS.llm_model_cache_dir),
     }
     if spec.trust_remote_code:
         kwargs["trust_remote_code"] = True
+    return kwargs
+
+
+def _model_kwargs(spec: ModelSpec, device: str) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        **_pretrained_kwargs(spec),
+        "dtype": _dtype_for_device(device),
+        "low_cpu_mem_usage": True,
+    }
     if device == "cuda":
         kwargs["device_map"] = "auto"
     return kwargs
@@ -749,20 +846,30 @@ def _model_kwargs(spec: ModelSpec, device: str) -> dict[str, Any]:
 def _load_runtime(spec: ModelSpec) -> LoadedRuntime:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    SETTINGS.llm_model_cache_dir.mkdir(parents=True, exist_ok=True)
     device = detect_device()
     kwargs = _model_kwargs(spec, device)
-    LOGGER.info("Loading generation model %s on %s", spec.model_id, device)
+    LOGGER.info(
+        "Loading generation model %s on %s (cache: %s)",
+        spec.model_id,
+        device,
+        SETTINGS.llm_model_cache_dir,
+    )
 
     if spec.prompt_style == "gemma":
         from transformers import AutoProcessor, Gemma3ForConditionalGeneration
 
-        processor = AutoProcessor.from_pretrained(spec.model_id)
+        processor = AutoProcessor.from_pretrained(
+            spec.model_id,
+            **_pretrained_kwargs(spec),
+        )
         model = Gemma3ForConditionalGeneration.from_pretrained(spec.model_id, **kwargs)
         tokenizer_or_processor = processor
     else:
-        tokenizer_kwargs = {"use_fast": True}
-        if spec.trust_remote_code:
-            tokenizer_kwargs["trust_remote_code"] = True
+        tokenizer_kwargs = {
+            **_pretrained_kwargs(spec),
+            "use_fast": True,
+        }
         tokenizer = AutoTokenizer.from_pretrained(spec.model_id, **tokenizer_kwargs)
         model = AutoModelForCausalLM.from_pretrained(spec.model_id, **kwargs)
         tokenizer_or_processor = tokenizer
@@ -927,71 +1034,72 @@ def generate_answer(
         "input_tokens": input_tokens,
         "output_tokens": int(generated_ids.shape[-1]),
         "load_ms": round(load_ms, 2),
+        "model_cache_hit": load_ms == 0.0,
         "generation_ms": round(generation_ms, 2),
         "warning": spec.warning,
     }
 
 
 def answer_question(payload: Mapping[str, Any]) -> dict[str, Any]:
+    request_started = time.perf_counter()
     request = AskRequest.parse(payload)
     retrieval = retrieve(request)
+    context_started = time.perf_counter()
     context, evidences = build_context(
         retrieval.hits,
         max_chars=request.max_context_chars,
     )
+    context_ms = (time.perf_counter() - context_started) * 1_000
+    spec = MODEL_SPECS[request.model_id]
 
     if not context:
         return {
             "question": request.question,
-            "retrieval": _retrieval_metadata(request, retrieval, evidences),
+            "retrieval": _retrieval_metadata(
+                request, retrieval, evidences, context_ms=context_ms
+            ),
             "context": "",
-            "answers": [
-                {
-                    "model_id": model_id,
-                    "label": MODEL_SPECS[model_id].label,
-                    "status": "skipped",
-                    "answer": NO_ANSWER_MESSAGE,
-                    "prompt_strategy": None,
-                    "warning": MODEL_SPECS[model_id].warning,
-                }
-                for model_id in request.model_ids
-            ],
+            "answer": {
+                "model_id": request.model_id,
+                "label": spec.label,
+                "status": "skipped",
+                "answer": NO_ANSWER_MESSAGE,
+                "prompt_strategy": None,
+                "warning": spec.warning,
+            },
+            "total_ms": round((time.perf_counter() - request_started) * 1_000, 2),
         }
 
-    answers: list[dict[str, Any]] = []
-    # Chỉ một request được thao tác model resident tại một thời điểm. Retrieval
-    # vẫn có thể chạy song song; phần GPU/CPU generation được tuần tự hóa.
+    prompt = build_prompt(request.model_id, request.question, context)
+    # Chỉ một request được thao tác model resident tại một thời điểm. Nếu model
+    # không đổi thì _ensure_runtime tái sử dụng model đang nằm trong RAM/VRAM.
     with _INFERENCE_LOCK:
-        for model_id in request.model_ids:
-            spec = MODEL_SPECS[model_id]
-            prompt = build_prompt(model_id, request.question, context)
-            try:
-                answers.append(
-                    generate_answer(
-                        spec,
-                        prompt,
-                        max_new_tokens=request.max_new_tokens,
-                    )
-                )
-            except Exception as exc:
-                LOGGER.error("Model %s failed: %s", model_id, exc, exc_info=True)
-                answers.append(
-                    {
-                        "model_id": model_id,
-                        "label": spec.label,
-                        "status": "error",
-                        "answer": "",
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "prompt_strategy": prompt.strategy,
-                        "warning": spec.warning,
-                    }
-                )
+        try:
+            answer = generate_answer(
+                spec,
+                prompt,
+                max_new_tokens=request.max_new_tokens,
+            )
+        except Exception as exc:
+            LOGGER.error("Model %s failed: %s", request.model_id, exc, exc_info=True)
+            answer = {
+                "model_id": request.model_id,
+                "label": spec.label,
+                "status": "error",
+                "answer": "",
+                "error": f"{type(exc).__name__}: {exc}",
+                "prompt_strategy": prompt.strategy,
+                "warning": spec.warning,
+            }
 
     return {
         "question": request.question,
-        "retrieval": _retrieval_metadata(request, retrieval, evidences),
+        "retrieval": _retrieval_metadata(
+            request, retrieval, evidences, context_ms=context_ms
+        ),
         "context": context,
-        "answers": answers,
+        "answer": answer,
+        "total_ms": round((time.perf_counter() - request_started) * 1_000, 2),
     }
 
 
@@ -999,6 +1107,8 @@ def _retrieval_metadata(
     request: AskRequest,
     retrieval: RetrievalResult,
     evidences: Sequence[Mapping[str, Any]],
+    *,
+    context_ms: float,
 ) -> dict[str, Any]:
     return {
         "chunk_method": request.chunk_method,
@@ -1012,6 +1122,11 @@ def _retrieval_metadata(
         "hit_count": len(retrieval.hits),
         "context_evidence_count": len(evidences),
         "retrieval_ms": round(retrieval.elapsed_ms, 2),
+        "graph_ms": round(retrieval.graph_ms, 2),
+        "embedding_ms": round(retrieval.embedding_ms, 2),
+        "embedding_cache_hit": retrieval.embedding_cache_hit,
+        "qdrant_ms": round(retrieval.qdrant_ms, 2),
+        "context_ms": round(context_ms, 2),
         "evidences": list(evidences),
     }
 
@@ -1029,7 +1144,7 @@ def public_config() -> dict[str, Any]:
         "models": [asdict(spec) for spec in MODEL_SPECS.values()],
         "defaults": {
             "chunk_method": "fixed",
-            "model_ids": ["phamhai/Llama-3.2-3B-Instruct-Frog"],
+            "model_id": "phamhai/Llama-3.2-3B-Instruct-Frog",
             "use_knowledge_graph": False,
             "top_k": SETTINGS.default_top_k,
             "max_context_chars": SETTINGS.default_max_context_chars,
@@ -1038,8 +1153,13 @@ def public_config() -> dict[str, Any]:
         "runtime": {
             "device": detect_device(),
             "embedding_model": SETTINGS.embedding_model,
+            "llm_model_cache_dir": str(SETTINGS.llm_model_cache_dir),
             "qdrant_url": SETTINGS.qdrant_url,
             "neo4j_configured": bool(SETTINGS.neo4j_password),
+            "embedding_preload": SETTINGS.preload_embedding,
+            "qdrant_preload": SETTINGS.preload_qdrant_client,
+            "embedding_local_files_only": SETTINGS.embedding_local_files_only,
+            "query_cache_size": SETTINGS.query_embedding_cache_size,
         },
     }
 
@@ -1061,15 +1181,14 @@ HTML_PAGE = r"""<!doctype html>
       box-shadow:0 5px 18px #0f172a0d}.controls{position:sticky;top:14px}h2,h3{margin:0 0 12px}
     label.title{display:block;font-weight:700;margin:14px 0 7px}select,textarea,input[type=number]{width:100%;
       border:1px solid var(--line);border-radius:7px;padding:9px;background:white;color:var(--ink)}textarea{min-height:115px;resize:vertical}
-    .model{display:grid;grid-template-columns:20px 1fr;gap:7px;padding:8px;border:1px solid var(--line);border-radius:7px;margin:6px 0}
-    .model small,.muted{color:var(--muted)}.warning{color:#9a6700;font-size:12px}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .muted{color:var(--muted)}.warning{color:#9a6700;font-size:12px}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
     .switch{display:flex;gap:9px;align-items:center;margin:14px 0}.collection{padding:8px;border-radius:6px;background:#eef6fa;
       color:var(--accent);overflow-wrap:anywhere;font-family:Consolas,monospace;font-size:12px}
     button{width:100%;border:0;border-radius:7px;padding:11px;background:var(--accent);color:white;font-weight:700;cursor:pointer}
     button:hover{background:var(--accent2)}button:disabled{opacity:.55;cursor:wait}.status{min-height:22px;margin-top:9px;color:var(--muted)}
     .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:14px}
     .metric{padding:10px;border:1px solid var(--line);border-radius:7px}.metric b{display:block;font-size:16px;overflow-wrap:anywhere}
-    .answers{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}.answer{border:1px solid var(--line);border-radius:8px;padding:14px}
+    .answer{border:1px solid var(--line);border-radius:8px;padding:14px}
     .answer.ok{border-top:4px solid var(--ok)}.answer.error{border-top:4px solid var(--bad)}.answer pre,.context{white-space:pre-wrap;
       overflow-wrap:anywhere;font:14px/1.55 Inter,Segoe UI,Arial,sans-serif}.meta{font-size:12px;color:var(--muted);margin:8px 0}
     details{margin-top:14px;border:1px solid var(--line);border-radius:8px;padding:10px}summary{cursor:pointer;font-weight:700}
@@ -1077,13 +1196,14 @@ HTML_PAGE = r"""<!doctype html>
   </style>
 </head>
 <body>
-<header><div class="wrap"><h1>Hybrid RAG Benchmark</h1><div class="sub">Chunking Method × Generation Model · Qdrant + Knowledge Graph tùy chọn</div></div></header>
+<header><div class="wrap"><h1>Hybrid RAG Benchmark</h1><div class="sub">Một Chunking Method × một Generation Model · Qdrant + Knowledge Graph tùy chọn</div></div></header>
 <main class="wrap"><div class="grid">
   <form id="form" class="panel controls">
     <h2>Cấu hình thử nghiệm</h2>
     <label class="title" for="chunk">Phương pháp chunking</label><select id="chunk"></select>
     <div id="collection" class="collection"></div>
-    <label class="title">Model sinh câu trả lời</label><div id="models"></div>
+    <label class="title" for="model">Model sinh câu trả lời</label><select id="model"></select>
+    <div id="model-note" class="warning"></div>
     <label class="switch"><input id="kg" type="checkbox"> Bật truy vấn Knowledge Graph</label>
     <div id="kg-note" class="warning"></div>
     <div class="row">
@@ -1095,8 +1215,8 @@ HTML_PAGE = r"""<!doctype html>
     <button id="submit" type="submit">Retrieve và sinh câu trả lời</button><div id="status" class="status"></div>
   </form>
   <section class="panel"><h2>Kết quả</h2><div id="empty" class="muted">Chưa chạy thử nghiệm.</div>
-    <div id="result" class="hidden"><div id="summary" class="summary"></div><div id="answers" class="answers"></div>
-      <details><summary>Context và evidence đã cấp cho tất cả model</summary><pre id="context" class="context"></pre></details>
+    <div id="result" class="hidden"><div id="summary" class="summary"></div><div id="answer"></div>
+      <details><summary>Context và evidence đã cấp cho model</summary><pre id="context" class="context"></pre></details>
     </div><div id="fatal" class="error-text"></div>
   </section>
 </div></main>
@@ -1105,29 +1225,28 @@ const el=id=>document.getElementById(id);let config;
 function metric(label,value){const d=document.createElement('div');d.className='metric';const s=document.createElement('span');s.textContent=label;
   const b=document.createElement('b');b.textContent=value??'N/A';d.append(s,b);return d}
 function updateCollection(){const m=config.chunk_methods.find(x=>x.id===el('chunk').value);el('collection').textContent=m?m.collection:''}
+function updateModelNote(){const m=config.models.find(x=>x.model_id===el('model').value);el('model-note').textContent=m?.warning||''}
 async function init(){const response=await fetch('/api/config');config=await response.json();
   for(const m of config.chunk_methods){const o=document.createElement('option');o.value=m.id;o.textContent=m.label;el('chunk').append(o)}
   el('chunk').value=config.defaults.chunk_method;el('chunk').addEventListener('change',updateCollection);updateCollection();
-  for(const m of config.models){const label=document.createElement('label');label.className='model';const c=document.createElement('input');c.type='checkbox';c.name='model';c.value=m.model_id;
-    c.checked=config.defaults.model_ids.includes(m.model_id);const box=document.createElement('div');const strong=document.createElement('strong');strong.textContent=m.label;
-    const small=document.createElement('small');small.textContent=`${m.model_id} · ${m.group}`;small.style.display='block';box.append(strong,small);
-    if(m.warning){const w=document.createElement('div');w.className='warning';w.textContent=m.warning;box.append(w)}label.append(c,box);el('models').append(label)}
+  for(const m of config.models){const o=document.createElement('option');o.value=m.model_id;o.textContent=`${m.label} · ${m.group}`;el('model').append(o)}
+  el('model').value=config.defaults.model_id;el('model').addEventListener('change',updateModelNote);updateModelNote();
   el('kg').checked=config.defaults.use_knowledge_graph;el('top-k').value=config.defaults.top_k;el('context-chars').value=config.defaults.max_context_chars;
   el('new-tokens').value=config.defaults.max_new_tokens;if(!config.runtime.neo4j_configured)el('kg-note').textContent='NEO4J_PASSWORD chưa được cấu hình.';
 }
 function render(data){const r=data.retrieval;el('empty').classList.add('hidden');el('result').classList.remove('hidden');el('fatal').textContent='';
   const summary=el('summary');summary.replaceChildren(metric('Chunking',r.chunk_method.toUpperCase()),metric('Hits / Evidence',`${r.hit_count} / ${r.context_evidence_count}`),
-    metric('KG route',r.graph_route),metric('Retrieval',`${r.retrieval_ms} ms`),metric('Collection',r.collection));
-  const answers=el('answers');answers.replaceChildren();for(const a of data.answers){const card=document.createElement('article');card.className=`answer ${a.status==='ok'?'ok':'error'}`;
+    metric('KG',`${r.graph_ms} ms · ${r.graph_route}`),metric('Embedding',`${r.embedding_ms} ms${r.embedding_cache_hit?' · cache':''}`),
+    metric('Qdrant',`${r.qdrant_ms} ms`),metric('Context',`${r.context_ms} ms`),metric('Toàn request',`${data.total_ms} ms`),metric('Collection',r.collection));
+  const answer=el('answer');answer.replaceChildren();const a=data.answer;const card=document.createElement('article');card.className=`answer ${a.status==='ok'?'ok':'error'}`;
     const h=document.createElement('h3');h.textContent=a.label;const id=document.createElement('div');id.className='muted';id.textContent=a.model_id;const meta=document.createElement('div');meta.className='meta';
-    meta.textContent=a.status==='ok'?`${a.prompt_strategy} · input ${a.input_tokens} · output ${a.output_tokens} · load ${a.load_ms} ms · generate ${a.generation_ms} ms`:a.prompt_strategy||'';
+    meta.textContent=a.status==='ok'?`${a.prompt_strategy} · input ${a.input_tokens} · output ${a.output_tokens} · ${a.model_cache_hit?'model cache hit':`load ${a.load_ms} ms`} · generate ${a.generation_ms} ms`:a.prompt_strategy||'';
     const body=document.createElement('pre');body.textContent=a.status==='ok'?a.answer:(a.error||a.answer||'Model bị bỏ qua');if(a.status!=='ok')body.className='error-text';
-    card.append(h,id,meta,body);if(a.warning){const w=document.createElement('div');w.className='warning';w.textContent=a.warning;card.append(w)}answers.append(card)}
+    card.append(h,id,meta,body);if(a.warning){const w=document.createElement('div');w.className='warning';w.textContent=a.warning;card.append(w)}answer.append(card);
   el('context').textContent=data.context||'Không có context.'}
-el('form').addEventListener('submit',async event=>{event.preventDefault();const modelIds=[...document.querySelectorAll('input[name=model]:checked')].map(x=>x.value);
-  if(!modelIds.length){el('status').textContent='Phải chọn ít nhất một model.';return}el('submit').disabled=true;el('status').textContent='Đang retrieve và chạy tuần tự các model...';el('fatal').textContent='';
+el('form').addEventListener('submit',async event=>{event.preventDefault();el('submit').disabled=true;el('status').textContent='Đang retrieve và sinh câu trả lời...';el('fatal').textContent='';
   try{const response=await fetch('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:el('question').value,
-    chunk_method:el('chunk').value,model_ids:modelIds,use_knowledge_graph:el('kg').checked,top_k:Number(el('top-k').value),
+    chunk_method:el('chunk').value,model_id:el('model').value,use_knowledge_graph:el('kg').checked,top_k:Number(el('top-k').value),
     max_context_chars:Number(el('context-chars').value),max_new_tokens:Number(el('new-tokens').value)})});const data=await response.json();
     if(!response.ok)throw new Error(data.error||'Request thất bại');render(data);el('status').textContent='Hoàn tất.'}
   catch(error){el('fatal').textContent=error.message;el('status').textContent='Có lỗi.'}finally{el('submit').disabled=false}});
@@ -1239,8 +1358,31 @@ def main(argv: Sequence[str] | None = None) -> None:
         level=getattr(logging, args.log_level),
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    if SETTINGS.preload_embedding:
+        preload_started = time.perf_counter()
+        try:
+            get_embedder()
+            LOGGER.info(
+                "Embedding model preloaded in %.2f ms",
+                (time.perf_counter() - preload_started) * 1_000,
+            )
+        except Exception as exc:
+            # Vẫn mở UI để người vận hành thấy lỗi cụ thể khi gửi request và có
+            # thể sửa HF cache/network mà không làm mất trang cấu hình.
+            LOGGER.warning("Embedding preload failed: %s", exc)
+    if SETTINGS.preload_qdrant_client:
+        qdrant_started = time.perf_counter()
+        try:
+            get_qdrant_client()
+            LOGGER.info(
+                "Qdrant client preloaded in %.2f ms",
+                (time.perf_counter() - qdrant_started) * 1_000,
+            )
+        except Exception as exc:
+            LOGGER.warning("Qdrant client preload failed: %s", exc)
     server = ThreadingHTTPServer((args.host, args.port), DemoRequestHandler)
     LOGGER.info("Hybrid RAG demo: http://%s:%s", args.host, args.port)
+    LOGGER.info("LLM model cache: %s", SETTINGS.llm_model_cache_dir)
     LOGGER.info(
         "Collections: %s",
         ", ".join(f"{method}={collection_name(method)}" for method in CHUNK_METHODS),
