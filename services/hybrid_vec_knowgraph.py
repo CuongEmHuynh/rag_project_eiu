@@ -9,6 +9,9 @@ import torch
 import os
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from functools import lru_cache
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # BM25 + RRF (hỗ trợ cả chạy như module top-level lẫn như package)
 if __package__:
@@ -425,9 +428,8 @@ def step5_answer_pipeline(
 # =========== Test 10 models LLM ===========
 MODELS = [
     # Vietnamese
-    # "phamhai/Llama-3.2-3B-Instruct-Frog",
+    "phamhai/Llama-3.2-3B-Instruct-Frog",
     # "vilm/vinallama-2.7b-chat",
-    # "arcee-ai/Arcee-VyLinh",
     "AITeamVN/Vi-Qwen2-3B-RAG",
     # "ricepaper/vi-gemma-2b-RAG",
     # "vinai/PhoGPT-4B-Chat",
