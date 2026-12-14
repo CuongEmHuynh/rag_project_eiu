@@ -10,7 +10,7 @@ from sentence_transformers import SentenceTransformer
 
 
 # Qdrant Config
-SERVERQDRANT="http://localhost:6333"
+SERVERQDRANT="http://14.225.210.182:6333"
 COLLECTION_NAME="rag_document"
 # MODEL_EMBEDDING="bkai-foundation-models/vietnamese-bi-encoder"
 MODEL_EMBEDDING="AITeamVN/Vietnamese_Embedding"

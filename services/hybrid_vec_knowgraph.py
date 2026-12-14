@@ -25,7 +25,7 @@ else:
 load_dotenv()
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD","CjeZD6XqRXhg")
 if not NEO4J_PASSWORD:
     raise RuntimeError("Thiếu biến môi trường NEO4J_PASSWORD (đặt trong file .env ở thư mục gốc dự án).")
 driver = GraphDatabase.driver(
@@ -39,9 +39,9 @@ os.makedirs(OUT_PUT_EVULATION_LLM, exist_ok=True)
 # Qdrant config 
 # Có thể ghi đè bằng biến môi trường; mặc định giữ như cũ. Mô hình embedding PHẢI cùng số chiều với collection
 # (vd. collection rag__sahc__bge_m3__... dùng BAAI/bge-m3, 1024 chiều; rag_document_v2 dùng bi-encoder 768 chiều).
-SERVERQDRANT=os.getenv("QDRANT_URL", "http://localhost:6333")
-COLLECTION_NAME=os.getenv("RAG_COLLECTION", "rag_document_v2")
-MODEL_EMBEDDING=os.getenv("EMBEDDING_MODEL", "bkai-foundation-models/vietnamese-bi-encoder")
+SERVERQDRANT=os.getenv("QDRANT_URL", "http://14.225.210.182:6333")
+COLLECTION_NAME=os.getenv("RAG_COLLECTION", "rag__sahc__bge_m3__dynamic__r001")
+MODEL_EMBEDDING=os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
 qdrant= QdrantClient(url=SERVERQDRANT)
 model = SentenceTransformer(
     MODEL_EMBEDDING
@@ -440,7 +440,7 @@ MODELS = [
 
 
     # # # Multilingual
-    # # "Qwen/Qwen2.5-3B-Instruct",
+     "Qwen/Qwen2.5-3B-Instruct",
     # # "meta-llama/Llama-3.2-3B-Instruct",
     # # "google/gemma-3-4b-it",  
     # # "HuggingFaceTB/SmolLM3-3B",

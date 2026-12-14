@@ -11,7 +11,7 @@ from qdrant_client.models import Filter, FieldCondition, MatchAny
 
 
 # Qdrant Config
-SERVERQDRANT="http://10.10.49.220:6333"
+SERVERQDRANT="http://14.225.210.182:6333"
 COLLECTION_NAME="rag_document_v2"
 MODEL_EMBEDDING="bkai-foundation-models/vietnamese-bi-encoder"
 OCR_DIR = Path("./data/file_contents")
