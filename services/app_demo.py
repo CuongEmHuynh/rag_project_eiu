@@ -164,8 +164,8 @@ class Settings:
     def from_env(cls) -> "Settings":
         return cls(
             host=os.getenv("APP_DEMO_HOST", "127.0.0.1"),
-            port=_env_int("APP_DEMO_PORT", 8001, minimum=1, maximum=65535),
-            qdrant_url=os.getenv("QDRANT_URL", "http://localhost:6333"),
+            port=_env_int("APP_DEMO_PORT", 8005, minimum=1, maximum=65535),
+            qdrant_url=os.getenv("QDRANT_URL", "http://14.225.210.182:6333"),
             qdrant_api_key=os.getenv("QDRANT_API_KEY") or None,
             qdrant_timeout=_env_float("QDRANT_TIMEOUT", 60.0, minimum=0.1),
             neo4j_uri=os.getenv("NEO4J_URI", "bolt://localhost:7687"),

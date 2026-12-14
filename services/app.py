@@ -40,7 +40,20 @@ def get_llm():
     return tokenizer, model
 
 
+#   "rrf"       : dense + BM25 (không dùng graph)
+#   "rrf_graph" : dense + BM25 + graph cộng điểm (Neo4j; lỗi Neo4j thì tự rơi về "rrf")
+#   "legacy"    : graph lọc cứng + dense (cách cũ)
+RETRIEVAL_MODE = os.getenv("RETRIEVAL_MODE", "rrf").lower()
+
+
 def retrieve_hits(question: str):
+    if RETRIEVAL_MODE in ("rrf", "rrf_graph"):
+        hits = rag.hybrid_retrieve_rrf(
+            question, rag.driver, rag.qdrant, rag.model, rag.COLLECTION_NAME, top_k=TOP_K,
+            graph_mode="boost" if RETRIEVAL_MODE == "rrf_graph" else "off",
+        )
+        return rag.sort_hits_in_order(hits)
+
     allowed_doc_ids = rag.graph_retrieve_documents(rag.driver, question)
     if isinstance(allowed_doc_ids, tuple):
         allowed_doc_ids = allowed_doc_ids[0]
@@ -60,7 +73,7 @@ def retrieve_hits(question: str):
             collection_name=rag.COLLECTION_NAME,
             query=query_vector,
             limit=TOP_K,
-        )
+        ).points
     return rag.sort_hits_in_order(hits)
 
 

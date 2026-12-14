@@ -104,40 +104,48 @@ def run_chunker(
         for document in documents
         for chunk in chunker.split(document)
     ]
+
+
+
+
 def main() -> dict[str, list[Chunk]]:
-    # 1. Load data
-    input_dir = Path("data/file_contents")
-    paths_content = sorted(path for path in input_dir.glob("*.txt") if path.is_file())
-    paths_content = sorted(
-        path for path in input_dir.glob("*.txt") if path.is_file()
-    )
-    if not paths_content:
-        raise ValueError(f"Không tìm thấy file .txt trong {input_dir.resolve()}")
+    # # 1. Load data
+    # input_dir = Path("data/file_contents")
+    # paths_content = sorted(path for path in input_dir.glob("*.txt") if path.is_file())
+    # paths_content = sorted(
+    #     path for path in input_dir.glob("*.txt") if path.is_file()
+    # )
+    # if not paths_content:
+    #     raise ValueError(f"Không tìm thấy file .txt trong {input_dir.resolve()}")
 
-    documents = load_documents(paths_content)
-    if not documents:
-        raise ValueError("Không có document hợp lệ sau bước chuẩn hoá")
+    # documents = load_documents(paths_content)
+    # if not documents:
+    #     raise ValueError("Không có document hợp lệ sau bước chuẩn hoá")
 
-    # 2. Tải BGE-M3. Lần đầu SentenceTransformer sẽ tải model từ Hugging Face;
-    # các lần sau sẽ đọc model từ cache cục bộ.
-    print(f"Đang tải semantic model: {BGE_M3_MODEL}")
-    semantic_model = SentenceTransformer(BGE_M3_MODEL)
+    # # 2. Tải BGE-M3. Lần đầu SentenceTransformer sẽ tải model từ Hugging Face;
+    # # các lần sau sẽ đọc model từ cache cục bộ.
+    # print(f"Đang tải semantic model: {BGE_M3_MODEL}")
+    # semantic_model = SentenceTransformer(BGE_M3_MODEL)
 
-    # 3. Khởi tạo và chạy từng phương pháp chunking.
-    chunkers = create_chunkers(semantic_model)
-    results: dict[str, list[Chunk]] = {}
+    # # 3. Khởi tạo và chạy từng phương pháp chunking.
+    # chunkers = create_chunkers(semantic_model)
+    # results: dict[str, list[Chunk]] = {}
 
-    for method, chunker in chunkers.items():
-        chunks = run_chunker(chunker, documents)
-        results[method] = chunks
+    # for method, chunker in chunkers.items():
+    #     chunks = run_chunker(chunker, documents)
+    #     results[method] = chunks
         
 
-        stats = compute_chunk_stats(chunks, semantic_model.tokenizer)
-        print("content",results[method])
+    #     stats = compute_chunk_stats(chunks, semantic_model.tokenizer)
+    #     print("content",results[method])
 
-        # print(f"{method}: {stats}")
+    #     # print(f"{method}: {stats}")
 
-    return results
+    # return results
+
+    #Search embedding
+    embedding_search()
+
 
 if __name__ == "__main__":
     main()

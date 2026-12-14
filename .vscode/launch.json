@@ -2,49 +2,22 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Debug embedding_v2 - Full model",
+            "name": "Chunking Artifact - Fixed",
             "type": "debugpy",
             "request": "launch",
-            "module": "services.embedding_v2",
+            "module": "services.method_chunking.main",
             "python": "${workspaceFolder}/env/bin/python",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "justMyCode": true,
-            "args": [
-                "--input",
-                "${workspaceFolder}/data/file_contents",
-                "--documents-csv",
-                "${workspaceFolder}/data/documents.csv",
-                "--output-dir",
-                "${workspaceFolder}/outputs/embedding_v2_debug",
-                "--verbose"
-            ],
+            "args": [],
             "env": {
-                "PYTHONPATH": "${workspaceFolder}"
+                "PYTHONPATH": "${workspaceFolder}",
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "TOKENIZERS_PARALLELISM": "false"
             }
         },
-        {
-            "name": "Debug embedding_v2 - Offline chunking",
-            "type": "debugpy",
-            "request": "launch",
-            "module": "services.embedding_v2",
-            "python": "${workspaceFolder}/env/bin/python",
-            "cwd": "${workspaceFolder}",
-            "console": "integratedTerminal",
-            "justMyCode": true,
-            "args": [
-                "--input",
-                "${workspaceFolder}/data/file_contents",
-                "--documents-csv",
-                "${workspaceFolder}/data/documents.csv",
-                "--output-dir",
-                "${workspaceFolder}/outputs/embedding_v2_debug",
-                "--offline-tokenizer",
-                "--verbose"
-            ],
-            "env": {
-                "PYTHONPATH": "${workspaceFolder}"
-            }
-        }
+      
     ]
 }

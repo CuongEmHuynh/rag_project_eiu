@@ -1,4 +1,5 @@
 import os
+from dotenv import load_dotenv
 from neo4j import GraphDatabase
 from qdrant_client import QdrantClient
 from qdrant_client.models import Filter, FieldCondition, MatchAny
@@ -9,10 +10,21 @@ import os
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from functools import lru_cache
 
-# Neo4j connection setup
-NEO4J_URI = "bolt://localhost:7687"
-NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = "CjeZD6XqRXhg"
+# BM25 + RRF (hỗ trợ cả chạy như module top-level lẫn như package)
+if __package__:
+    from .graph_boost import graph_boost_lists
+    from .lexical_fusion import fused_search
+else:
+    from graph_boost import graph_boost_lists
+    from lexical_fusion import fused_search
+
+# Neo4j connection setup (đọc từ biến môi trường / file .env)
+load_dotenv()
+NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD")
+if not NEO4J_PASSWORD:
+    raise RuntimeError("Thiếu biến môi trường NEO4J_PASSWORD (đặt trong file .env ở thư mục gốc dự án).")
 driver = GraphDatabase.driver(
     NEO4J_URI,
     auth=(NEO4J_USER, NEO4J_PASSWORD)
@@ -22,9 +34,11 @@ OUT_PUT_EVULATION_LLM = "out\\result_evulationLLM"
 os.makedirs(OUT_PUT_EVULATION_LLM, exist_ok=True)
 
 # Qdrant config 
-SERVERQDRANT="http://localhost:6333"
-COLLECTION_NAME="rag_document_v2"
-MODEL_EMBEDDING="bkai-foundation-models/vietnamese-bi-encoder"
+# Có thể ghi đè bằng biến môi trường; mặc định giữ như cũ. Mô hình embedding PHẢI cùng số chiều với collection
+# (vd. collection rag__sahc__bge_m3__... dùng BAAI/bge-m3, 1024 chiều; rag_document_v2 dùng bi-encoder 768 chiều).
+SERVERQDRANT=os.getenv("QDRANT_URL", "http://localhost:6333")
+COLLECTION_NAME=os.getenv("RAG_COLLECTION", "rag_document_v2")
+MODEL_EMBEDDING=os.getenv("EMBEDDING_MODEL", "bkai-foundation-models/vietnamese-bi-encoder")
 qdrant= QdrantClient(url=SERVERQDRANT)
 model = SentenceTransformer(
     MODEL_EMBEDDING
@@ -146,7 +160,9 @@ def graph_retrieve_documents(driver, question: str):
         return graph_query_event(driver, event)
 
     else:
-        return [], "VECTOR_ONLY"   # fallback → Vector-first
+        # Fallback → Vector-first. Luôn trả về list (rỗng) để cùng kiểu với các nhánh trên;
+        # trước đây trả về tuple ([], "VECTOR_ONLY") nên `if allowed_doc_ids:` luôn đúng và `.lower()` lỗi.
+        return []
 
 
 # ===== Qdrant Vector Search =====
@@ -189,6 +205,39 @@ def hybrid_retrieve(
             limit=top_k
         ).points
     return hits
+
+
+def hybrid_retrieve_rrf(
+    question: str,
+    driver,
+    qdrant: QdrantClient,
+    embedder,
+    collection: str,
+    top_k: int = 5,
+    use_graph_filter: bool = False,
+    n_candidates: int = 50,
+    max_per_doc: int = 3,
+    graph_mode: str = "off",
+):
+    """Truy xuất lai dense (Qdrant) + BM25, hợp nhất bằng RRF (xem lexical_fusion.py).
+
+    graph_mode:
+      "off"    (mặc định): graph KHÔNG tham gia; dense và BM25 chạy trên toàn kho.
+      "boost"  : graph CỘNG ĐIỂM. Hạt giống (MSSV, số hiệu, tên không dấu, loại quyết định) lấy từ Neo4j, chunk của các văn bản
+                 được nhắc tới nhận thêm điểm RRF; không loại tài liệu nào (xem graph_boost.py). Neo4j lỗi thì tự bỏ qua graph.
+      "filter" : hành vi cũ, graph chọn danh sách văn bản rồi LỌC CỨNG cả hai nguồn (tương đương use_graph_filter=True).
+    Trả về list Hit (có .payload, .score, .id), payload đã bổ sung khóa v1 (chunk_text, doc_id...).
+    """
+    if use_graph_filter:
+        graph_mode = "filter"
+    allowed = graph_retrieve_documents(driver, question) if graph_mode == "filter" else None
+    boosts = graph_boost_lists(driver, question) if graph_mode == "boost" else ()
+    qvec = embedder.encode(question).tolist()
+    return fused_search(
+        qdrant, collection, qvec, question,
+        top_k=top_k, n_candidates=n_candidates, max_per_doc=max_per_doc,
+        allowed_doc_ids=allowed or None, boost_lists=boosts,
+    )
 
 
 def sort_hits_in_order(hits):
@@ -382,22 +431,22 @@ MODELS = [
     "AITeamVN/Vi-Qwen2-3B-RAG",
     # "ricepaper/vi-gemma-2b-RAG",
     # "vinai/PhoGPT-4B-Chat",
-    # "Viet-Mistral/Vistral-7B-Chat",
-    "vinai/PhoGPT-4B-Chat",
-    "phamhai/Llama-3.2-3B-Instruct-Frog",
-    "vilm/vietcuna-3b-v2"
+    # # "Viet-Mistral/Vistral-7B-Chat",
+    # "vinai/PhoGPT-4B-Chat",
+    # "phamhai/Llama-3.2-3B-Instruct-Frog",
+    # "vilm/vietcuna-3b-v2"
 
 
-    # # Multilingual
-    # "Qwen/Qwen2.5-3B-Instruct",
-    # "meta-llama/Llama-3.2-3B-Instruct",
-    # "google/gemma-3-4b-it",  
-    # "HuggingFaceTB/SmolLM3-3B",
-    # "microsoft/Phi-3.5-mini-instruct",
-    "meta-llama/Llama-3.2-3B",
-    "Qwen/Qwen2.5-3B",
-    "openbmb/MiniCPM3-4B",
-    "google/gemma-3-4b-it"
+    # # # Multilingual
+    # # "Qwen/Qwen2.5-3B-Instruct",
+    # # "meta-llama/Llama-3.2-3B-Instruct",
+    # # "google/gemma-3-4b-it",  
+    # # "HuggingFaceTB/SmolLM3-3B",
+    # # "microsoft/Phi-3.5-mini-instruct",
+    # "meta-llama/Llama-3.2-3B",
+    # "Qwen/Qwen2.5-3B",
+    # "openbmb/MiniCPM3-4B",
+    # "google/gemma-3-4b-it"
 
 
 ]
